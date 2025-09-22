@@ -1,0 +1,3 @@
+import joblib
+joblib.dump(model, "air_quality_model_5years.pkl")
+files.download("air_quality_model_5years.pkl")

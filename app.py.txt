@@ -1,0 +1,248 @@
+# app.py
+import streamlit as st
+import pandas as pd
+import numpy as np
+import joblib
+import plotly.express as px
+import plotly.graph_objects as go
+from pathlib import Path
+
+# ---------------------------
+# Page config
+# ---------------------------
+st.set_page_config(
+    page_title="Air Quality Dashboard",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# ---------------------------
+# Helpers: load data & model
+# ---------------------------
+@st.cache_data
+def load_data(csv_path: str):
+    df = pd.read_csv(csv_path)
+    # ensure expected columns exist
+    # standardize names
+    df.columns = df.columns.str.strip().str.lower().str.replace(' ', '_', regex=True)
+    # parse date
+    if 'date' in df.columns:
+        df['date'] = pd.to_datetime(df['date'])
+    if 'month_num' not in df.columns and 'date' in df.columns:
+        df['month_num'] = df['date'].dt.month
+    if 'season' not in df.columns and 'month_num' in df.columns:
+        def get_season(m):
+            return ('Winter' if m in [12,1,2] else
+                    'Summer' if m in [3,4,5] else
+                    'Monsoon' if m in [6,7,8] else 'Autumn')
+        df['season'] = df['month_num'].apply(get_season)
+    return df
+
+@st.cache_resource
+def load_model(pkl_path: str):
+    return joblib.load(pkl_path)
+
+# ---------------------------
+# Paths (relative)
+# ---------------------------
+DEFAULT_CSV = "synthetic_air_quality_5years_clean.csv"
+DEFAULT_MODEL = "air_quality_model_5years.pkl"
+
+# ---------------------------
+# UI: header + sidebar
+# ---------------------------
+st.title("Air Quality Dashboard — (Synthetic Data)")
+st.markdown("Interactive dashboard to explore PM2.5 and related pollutants, "
+            "understand cigarette-equivalent impact and predict high-pollution days.")
+
+with st.sidebar:
+    st.header("Data & Model")
+    csv_path = st.text_input("CSV filename (in this folder)", DEFAULT_CSV)
+    model_path = st.text_input("Model filename (in this folder)", DEFAULT_MODEL)
+    st.write("---")
+    st.header("Filters")
+    # we will populate these after loading data
+    st.write("Load dataset to see filter options.")
+    st.write("---")
+    st.caption("Make sure CSV and model are in same folder as app.py for deployment.")
+
+# ---------------------------
+# Load dataset & model with error handling
+# ---------------------------
+data_load_error = None
+model_load_error = None
+df = None
+model = None
+
+if Path(csv_path).exists():
+    try:
+        df = load_data(csv_path)
+    except Exception as e:
+        data_load_error = str(e)
+else:
+    data_load_error = f"File not found: {csv_path}"
+
+if Path(model_path).exists():
+    try:
+        model = load_model(model_path)
+    except Exception as e:
+        model_load_error = str(e)
+else:
+    model_load_error = f"File not found: {model_path}"
+
+if data_load_error:
+    st.error(f"Dataset load error — {data_load_error}")
+    st.stop()
+
+if model_load_error:
+    st.warning(f"Model load warning — {model_load_error}")
+    # continue — app can still function without model
+
+# ---------------------------
+# Prepare filters now that df is loaded
+# ---------------------------
+cities = sorted(df['city'].dropna().unique())
+seasons = sorted(df['season'].dropna().unique())
+months = sorted(df['month_num'].dropna().unique())
+
+# Replace sidebar filter placeholders
+with st.sidebar:
+    city = st.selectbox("City", cities, index=0)
+    season = st.selectbox("Season", seasons, index=0)
+    month = st.slider("Month", int(min(months)), int(max(months)), int(min(months)))
+    st.write("---")
+    st.header("Cigarette Equivalent Calculator")
+    pm25_for_calc = st.number_input("Enter PM2.5 (µg/m³)", min_value=0.0, value=50.0, step=1.0)
+    # 22 µg/m³ ~ 1 cigarette/day (example)
+    cig_equiv_calc = pm25_for_calc / 22.0
+    if cig_equiv_calc > 15:
+        st.error(f"Cigarette equivalent: {cig_equiv_calc:.1f} cigarettes/day")
+    elif cig_equiv_calc > 5:
+        st.warning(f"Cigarette equivalent: {cig_equiv_calc:.1f} cigarettes/day")
+    else:
+        st.success(f"Cigarette equivalent: {cig_equiv_calc:.1f} cigarettes/day")
+
+# ---------------------------
+# Main layout: tabs
+# ---------------------------
+tab_overview, tab_trends, tab_predict, tab_download = st.tabs(
+    ["Overview", "Trends & Analysis", "Prediction", "Download"]
+)
+
+# ---------------------------
+# Overview tab
+# ---------------------------
+with tab_overview:
+    st.header("Overview")
+    col1, col2 = st.columns([2, 1])
+
+    with col1:
+        st.subheader(f"Dataset sample — {city}, {season}, month {month}")
+        sample = df[(df['city']==city) & (df['season']==season) & (df['month_num']==month)]
+        if sample.empty:
+            st.info("No rows match the selected filters (try changing them).")
+        else:
+            st.dataframe(sample.head(50), use_container_width=True)
+
+    with col2:
+        st.subheader("Key Metrics (filtered)")
+        filtered = sample
+        if filtered.empty:
+            st.metric("Average PM2.5", "N/A")
+            st.metric("Avg Cigarette Equivalent", "N/A")
+            st.metric("High PM2.5 days (count)", "N/A")
+        else:
+            avg_pm25 = filtered['pm2_5'].mean()
+            avg_cig = filtered['cigarette_equivalent'].mean()
+            high_count = filtered['high_pm2_5'].sum() if 'high_pm2_5' in filtered.columns else "N/A"
+            st.metric("Average PM2.5 (µg/m³)", f"{avg_pm25:.2f}")
+            st.metric("Avg Cigarette Equivalent", f"{avg_cig:.2f}")
+            st.metric("High PM2.5 days (count)", f"{int(high_count)}")
+
+    st.markdown("---")
+    st.subheader("Top polluted cities (average PM2.5 over full data)")
+    top_cities = df.groupby('city')['pm2_5'].mean().sort_values(ascending=False).head(10)
+    fig_bar = px.bar(top_cities, x=top_cities.index, y=top_cities.values,
+                     labels={'x':'City','y':'Avg PM2.5'}, title="Top cities by average PM2.5")
+    st.plotly_chart(fig_bar, use_container_width=True)
+
+# ---------------------------
+# Trends & Analysis tab
+# ---------------------------
+with tab_trends:
+    st.header("Time Series & Analysis")
+    st.subheader(f"PM2.5 trend for {city}")
+    df_city = df[df['city']==city].sort_values('date')
+    if df_city.empty:
+        st.info("No data for this city.")
+    else:
+        fig_ts = px.line(df_city, x='date', y='pm2_5', title=f"{city} — PM2.5 over time", labels={'pm2_5':'PM2.5 (µg/m³)'})
+        st.plotly_chart(fig_ts, use_container_width=True)
+
+        st.subheader("Cigarette Equivalent over time")
+        fig_cig = px.line(df_city, x='date', y='cigarette_equivalent', title=f"{city} — Cigarette Equivalent over time", labels={'cigarette_equivalent':'Cigarettes/day'})
+        st.plotly_chart(fig_cig, use_container_width=True)
+
+        st.subheader("Pollutant correlations (sampled for speed)")
+        poll_cols = [c for c in ['pm2_5','pm10','no2','so2','co','cigarette_equivalent'] if c in df.columns]
+        corr_df = df_city[poll_cols].dropna().sample(min(2000, len(df_city))).corr()
+        fig_corr = px.imshow(corr_df, text_auto=True, aspect="auto", title="Correlation matrix (sample)")
+        st.plotly_chart(fig_corr, use_container_width=True)
+
+    st.markdown("---")
+    st.subheader("Seasonal Comparison")
+    try:
+        season_avg = df.groupby(['season'])['pm2_5'].mean().reindex(['Winter','Autumn','Monsoon','Summer'])
+        fig_season = px.bar(season_avg, x=season_avg.index, y=season_avg.values, labels={'x':'Season','y':'Avg PM2.5'}, title="Average PM2.5 by Season")
+        st.plotly_chart(fig_season, use_container_width=True)
+    except Exception:
+        st.info("Not enough data for seasonal chart.")
+
+# ---------------------------
+# Prediction tab
+# ---------------------------
+with tab_predict:
+    st.header("Predict High PM2.5 Day (classification)")
+    st.write("Provide pollutant values and click Predict.")
+
+    left_col, right_col = st.columns(2)
+    with left_col:
+        pm10_val = st.number_input("PM10 (µg/m³)", min_value=0.0, value=50.0)
+        no2_val = st.number_input("NO2 (µg/m³)", min_value=0.0, value=40.0)
+    with right_col:
+        so2_val = st.number_input("SO2 (µg/m³)", min_value=0.0, value=12.0)
+        co_val = st.number_input("CO (mg/m³)", min_value=0.0, value=1.0)
+    cig_val = st.number_input("Cigarette Equivalent", min_value=0.0, value=pm10_val/22.0)
+
+    if model is None:
+        st.warning("Model not loaded — prediction unavailable.")
+    else:
+        X_input = np.array([[pm10_val, no2_val, so2_val, co_val, cig_val]])
+        try:
+            pred = model.predict(X_input)[0]
+            pred_proba = model.predict_proba(X_input)[0].max() if hasattr(model, "predict_proba") else None
+            st.metric("Predicted High PM2.5 Day", "Yes" if pred==1 else "No", delta=f"Confidence: {pred_proba:.2f}" if pred_proba else "")
+            if pred == 1:
+                st.error("Prediction: HIGH PM2.5 day — take precautions")
+            else:
+                st.success("Prediction: Normal PM2.5 day")
+        except Exception as e:
+            st.error(f"Prediction error: {e}")
+
+# ---------------------------
+# Download tab
+# ---------------------------
+with tab_download:
+    st.header("Download Filtered Data")
+    st.write("Apply sidebar filters and download the matching rows.")
+    filtered_global = df[(df['city']==city) & (df['season']==season) & (df['month_num']==month)]
+    st.dataframe(filtered_global.head(100), use_container_width=True)
+    csv = filtered_global.to_csv(index=False).encode('utf-8')
+    st.download_button("Download filtered CSV", data=csv, file_name=f"{city}_{season}_month{month}.csv", mime="text/csv")
+
+# ---------------------------
+# Footer / notes
+# ---------------------------
+st.markdown("---")
+st.caption("Notes: This app uses a synthetic dataset for demonstration. Cigarette equivalent conversion used here is an approximation for visualization purposes.")
+

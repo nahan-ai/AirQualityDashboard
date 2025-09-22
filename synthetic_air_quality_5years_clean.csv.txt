@@ -1,0 +1,3 @@
+from google.colab import files
+df.to_csv("synthetic_air_quality_5years_clean.csv", index=False)
+files.download("synthetic_air_quality_5years_clean.csv")
